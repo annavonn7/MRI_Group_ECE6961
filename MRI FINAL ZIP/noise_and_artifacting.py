@@ -1,18 +1,19 @@
 """Interactive educational MRI forward model for one movable voxel.
 
-Install dependencies once with:  pip install numpy matplotlib
+Install dependencies once with:  pip install numpy matplotlib nibabel
 Run this file with:             python mri_single_voxel_forward_model.py
 
-This program models one finite circular voxel-region, rather than an image
-made from several tissues.  Its adjustable radius makes the object large
-enough to show its spatial structure in object space, k-space, and the final
-reconstruction.  It still follows the MRI forward model: predict a complex
+Choose a finite circular region or a BrainWeb discrete tissue-label phantom.
+The brain uses illustrative tissue values, with source T2 values used as
+approximate T2* values, not measured T2* maps. The model predicts a complex
 transverse signal, encode it in k-space with gradients, add optional receiver
 noise, and reconstruct with an inverse Fourier transform.
 """
 
 # Import NumPy for arrays, complex arithmetic, exponentials, and random noise.
 import numpy as np
+# Import Path to locate the BrainWeb dataset independently of the launch directory.
+from pathlib import Path
 # Import Matplotlib for the plots and interactive user interface.
 import matplotlib.pyplot as plt
 # Import colour-map helpers for the fixed-scale three-dimensional B0 surface.
@@ -62,6 +63,21 @@ VOXEL_RADIUS_M = 0.025
 NOISE_SEED = 123
 # Fix the B0-map display range in ppm so colour changes are directly comparable between settings.
 B0_DISPLAY_LIMIT_PPM = 35.0
+# Use the same BrainWeb discrete phantom and axial slice as the reference script.
+BRAINWEB_MINC = Path(r"C:\Users\BronzeLeaf47\Desktop\ECE6961_Medical_Imaging\Repository\MRI_Group_ECE6961\MRI\phantom_1.0mm_normal_crisp.mnc")
+BRAINWEB_SLICE = 90
+# Match the reference script's illustrative proton density, T1 and T2 values.
+# This gradient-echo model uses those T2 values as illustrative T2* proxies.
+BRAINWEB_TISSUES = {
+    0: (0.00, 1.00, 0.001), 1: (1.00, 4.00, 0.500),
+    2: (0.86, 1.30, 0.050), 3: (0.77, 0.83, 0.040),
+    4: (0.90, 0.35, 0.060), 5: (0.80, 0.90, 0.035),
+    6: (0.70, 0.60, 0.030), 7: (0.05, 0.30, 0.010),
+    8: (0.85, 1.10, 0.045), 9: (0.65, 0.90, 0.030),
+}
+# Cache the brain signal and any loading error so moving a slider does not reread the volume.
+brain_cache = None
+brain_error = None
 
 # Make the image-space coordinate at the centre of every reconstruction pixel.
 coords_m = (np.arange(N) - N / 2) * FOV_M / N
@@ -177,9 +193,9 @@ for index, (label, low, high, initial) in enumerate(slider_specs):
 # Create a checkbox panel for turning each optional physical effect on or off.
 check_axis = fig.add_axes([0.75, 0.055, 0.21, 0.190])
 # Store the desired startup state for every checkbox so the reset button can restore it exactly.
-INITIAL_CHECK_STATES = [True, False, False, False, False]
+INITIAL_CHECK_STATES = [True, False, False, False, False, False]
 # Motion is enabled initially, while B0 modifiers and noise begin disabled.
-checks = CheckButtons(check_axis, ["Enable motion", "Receiver noise", "Uniform B0 floor", "Linear B0 ramp", "Local B0 bump"], INITIAL_CHECK_STATES)
+checks = CheckButtons(check_axis, ["Enable motion", "Receiver noise", "Uniform B0 floor", "Linear B0 ramp", "Local B0 bump", "Brain (off = voxel)"], INITIAL_CHECK_STATES)
 # Put a concise title above the checkbox panel.
 check_axis.set_title("Optional effects", fontsize=9)
 # Add a reset button directly above the options box.
@@ -208,6 +224,55 @@ def make_circular_voxel(signal_at_te, x_m, y_m, radius_m):
     inside_voxel = squared_distance_m2 <= radius_m ** 2
     # Assign the predicted TE signal inside the region and zero signal outside it.
     return signal_at_te * inside_voxel.astype(float)
+
+
+def load_brain_signal():
+    """Load the reference phantom slice and calculate tissue-wise GRE signal."""
+    # Import nibabel only when brain mode is selected, keeping voxel mode usable without it.
+    import nibabel as nib
+    # Provide a useful error if the dataset has moved.
+    if not BRAINWEB_MINC.is_file():
+        raise FileNotFoundError(f"BrainWeb file not found: {BRAINWEB_MINC}")
+    # The reference phantom stores spatial axes as z, y, x.
+    volume = nib.load(str(BRAINWEB_MINC)).dataobj
+    if len(volume.shape) != 3 or not 0 <= BRAINWEB_SLICE < volume.shape[0]:
+        raise ValueError(f"Expected a 3-D volume containing slice {BRAINWEB_SLICE}; got {volume.shape}")
+    # Read just the axial slice and preserve its discrete tissue labels.
+    raw = np.asanyarray(volume[BRAINWEB_SLICE])
+    if not np.all(np.isfinite(raw)) or not np.all(raw == np.round(raw)):
+        raise ValueError("The selected BrainWeb slice must contain integer tissue labels.")
+    labels = raw.astype(int)
+    # Pad the shorter dimension before nearest-neighbor resizing, matching the reference script.
+    side = max(labels.shape)
+    padded = np.zeros((side, side), dtype=int)
+    y0, x0 = (side - labels.shape[0]) // 2, (side - labels.shape[1]) // 2
+    padded[y0:y0 + labels.shape[0], x0:x0 + labels.shape[1]] = labels
+    sample = np.rint(np.linspace(0, side - 1, N)).astype(int)
+    labels = padded[np.ix_(sample, sample)]
+    # Refuse unexpected labels instead of silently assigning incorrect tissue properties.
+    unknown = set(np.unique(labels)) - set(BRAINWEB_TISSUES)
+    if unknown:
+        raise ValueError(f"Unknown BrainWeb tissue labels: {sorted(unknown)}")
+    # Calculate signal independently for each tissue with the existing GRE model.
+    image = np.zeros((N, N), dtype=float)
+    for label, (rho, t1, t2star_proxy) in BRAINWEB_TISSUES.items():
+        tissue_signal, _ = spoiled_gre_signal(rho, t1, t2star_proxy, TR_S, TE_S, B1_T)
+        image[labels == label] = tissue_signal
+    return image
+
+
+def translate_image(image, dx_m, dy_m):
+    """Move the brain by the nearest whole pixel, filling uncovered areas with zero."""
+    # Convert physical displacement to pixel displacement on the simulator's grid.
+    dx = int(np.round(dx_m * N / FOV_M))
+    dy = int(np.round(dy_m * N / FOV_M))
+    # Copy only the overlap between the original and translated image; never wrap around.
+    moved = np.zeros_like(image)
+    x_start, x_end = max(0, dx), min(N, N + dx)
+    y_start, y_end = max(0, dy), min(N, N + dy)
+    if x_end > x_start and y_end > y_start:
+        moved[y_start:y_end, x_start:x_end] = image[y_start-dy:y_end-dy, x_start-dx:x_end-dx]
+    return moved
 
 
 def make_b0_off_resonance_map(floor_ppm, ramp_ppm_per_fov, bump_ppm, bump_x_m, bump_y_m, bump_radius_m):
@@ -283,7 +348,7 @@ def make_kspace(object_before, object_after, gx_tpm, gy_tpm, off_resonance_hz, m
 def update(_=None):
     """Read controls, run the MRI forward model, and redraw every plot."""
     # Allow this function to replace the existing three-dimensional B0 surface artist.
-    global b0_surface
+    global b0_surface, brain_cache, brain_error
     # Convert the prescribed motion in x from millimetres to metres.
     dx_m = sliders[0].val * 1e-3
     # Convert the prescribed motion in y from millimetres to metres.
@@ -304,8 +369,8 @@ def update(_=None):
     noise_sd = sliders[8].val
     # Use the fixed seed so a control change does not also create an unrelated new noise realization.
     seed = NOISE_SEED
-    # Read the five checkbox states in their displayed order.
-    motion_on, noise_on, floor_on, ramp_on, bump_on = checks.get_status()
+    # Read the effect switches and the brain/voxel selection.
+    motion_on, noise_on, floor_on, ramp_on, bump_on, brain_on = checks.get_status()
     # Use the floor slider only while its modifier is enabled.
     active_floor_ppm = floor_ppm if floor_on else 0.0
     # Use the ramp slider only while its modifier is enabled.
@@ -319,6 +384,19 @@ def update(_=None):
     object_before = make_circular_voxel(signal_at_te, VOXEL_X_M, VOXEL_Y_M, VOXEL_RADIUS_M)
     # Make the same finite object at its displaced position after the motion event.
     object_after = make_circular_voxel(signal_at_te, VOXEL_X_M + dx_m, VOXEL_Y_M + dy_m, VOXEL_RADIUS_M)
+    # Load and cache the brain on first selection; report failures without breaking voxel mode.
+    if brain_on:
+        if brain_cache is None and brain_error is None:
+            try:
+                brain_cache = load_brain_signal()
+            except Exception as exc:
+                brain_error = f"Brain unavailable: {exc}"
+                print(brain_error)
+        if brain_cache is not None:
+            object_before = brain_cache
+            object_after = translate_image(brain_cache, dx_m, dy_m)
+    # Identify the selected object in the reference panel.
+    axes[0].set_title("BrainWeb reference: before motion" if brain_on and brain_cache is not None else "Voxel reference: before motion")
     # Make the scanner-fixed B0 map that causes spatially varying off-resonance frequency.
     off_resonance_hz, b0_offset_ppm = make_b0_off_resonance_map(active_floor_ppm, active_ramp_ppm_per_fov, active_bump_ppm, bump_x_m, bump_y_m, bump_radius_m)
     # Generate the acquired k-space from the forward model and add any enabled noise.
@@ -334,7 +412,7 @@ def update(_=None):
     # Update the object panel with the fixed finite reference object before its motion event.
     object_im.set_data(object_display)
     # Update the object brightness scale without dividing by zero for a zero-density voxel.
-    object_im.set_clim(0, max(signal_at_te, 1e-9))
+    object_im.set_clim(0, max(np.max(np.abs(object_display)), 1e-9))
     # Update the k-space panel with logarithmic magnitude so its central low-frequency energy is visible.
     kspace_im.set_data(np.log1p(np.abs(kspace)))
     # Scale the k-space display to its current peak.
@@ -387,8 +465,11 @@ def update(_=None):
                          f"floor: {active_floor_ppm:.2f} ppm   |   ramp: {active_ramp_ppm_per_fov:.2f} ppm/FOV   |   bump: {active_bump_ppm:.2f} ppm   |   "
                          f"motion: {'on' if motion_on else 'off'}   |   "
                          f"Fourier grid: {'matched' if grid_matched else 'mismatched'}   |   timing: {'feasible' if timing_ok else 'not feasible'}")
+    # Clearly expose a dataset or dependency error instead of silently pretending to show a brain.
+    if brain_on and brain_cache is None:
+        status_text.set_text(f"{brain_error} (install nibabel or check BRAINWEB_MINC); showing voxel")
     # Use red text whenever either important diagnostic check fails.
-    status_text.set_color("black" if grid_matched and timing_ok else "tab:red")
+    status_text.set_color("black" if grid_matched and timing_ok and not (brain_on and brain_cache is None) else "tab:red")
     # Ask Matplotlib to redraw without blocking interaction.
     fig.canvas.draw_idle()
 
