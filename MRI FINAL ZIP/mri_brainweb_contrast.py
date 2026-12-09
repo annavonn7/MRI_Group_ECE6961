@@ -6,7 +6,7 @@ Run:     python mri_brainweb_contrast.py
 
 Download the BrainWeb *discrete* MINC phantom and set BRAINWEB_MINC below.
 Each tissue uses its assigned baseline proton-density, T1, and T2 values;
-gadolinium is then applied uniformly to all non-background tissue labels. The displayed
+gadolinium is applied only within a separate central lesion mask. The displayed
 signal uses the common short-TE ideal spin-echo approximation, not a complete
 MRI acquisition or reconstruction model.
 """
@@ -30,6 +30,7 @@ MAX_TE_MS = 300.0
 N = 128
 BRAINWEB_MINC = Path("phantom_1.0mm_normal_crisp.mnc")
 SLICE_INDEX = 90
+CHESS_PREPARATION_DELAY_MS = 20.0
 
 # BrainWeb discrete-phantom labels with illustrative nominal tissue properties:
 # (display name, relative proton density, T1 seconds, T2 seconds). These are
@@ -108,8 +109,65 @@ def brainweb_parameter_maps(labels):
     return rho, t1, t2
 
 
+def create_lesion_mask(shape, fraction=0.15):
+    """Return a centered square Boolean mask without changing tissue labels."""
+    height, width = shape
+    side = max(1, int(round(min(height, width) * fraction)))
+    y0 = (height - side) // 2
+    x0 = (width - side) // 2
+    mask = np.zeros(shape, dtype=bool)
+    mask[y0:y0 + side, x0:x0 + side] = True
+    return mask
+
+
+def create_gadolinium_map(shape, lesion_mask, concentration, enabled):
+    """Apply the selected mM dose only inside the lesion when enabled."""
+    concentration_map = np.zeros(shape, dtype=float)
+    if enabled:
+        concentration_map[lesion_mask] = concentration
+    return concentration_map
+
+
+def apply_gadolinium_relaxation(t1_baseline, t2_baseline, concentration_map):
+    """Apply R1/R2 relaxivity to baseline maps; relaxivities use s^-1 mM^-1."""
+    r1 = 1 / t1_baseline + R1_RELAXIVITY * concentration_map
+    r2 = 1 / t2_baseline + R2_RELAXIVITY * concentration_map
+    return 1 / r1, 1 / r2
+
+
+def apply_chess_fat_suppression(base_signal, labels, t1_baseline, t2_map,
+                                rho, enabled, delay_ms, te_ms):
+    """Apply simplified educational CHESS preparation to fat pixels only.
+
+    The ideal selective pulse sets fat Mz to zero and the spoiler removes net
+    transverse fat magnetization. After the preparation delay, longitudinal
+    magnetization recovers as M0*(1-exp(-delay/T1fat)). This is treated as the
+    fat Mz at the next excitation (a simplified single-preparation model); the
+    ordinary spin-echo T1 factor is therefore replaced by this recovered Mz,
+    rather than multiplied by a second, independent recovery term. Water and
+    other tissues retain the ordinary signal calculation. This is not a full
+    Bloch or scanner-level CHESS simulation.
+    """
+    if not enabled:
+        return base_signal
+    fat_mask = labels == 4
+    if np.any(fat_mask):
+        fat_t1_s = BRAINWEB_TISSUES[4][2]
+        recovered_mz = 1 - np.exp(-(delay_ms / 1000) / fat_t1_s)
+        # Replace the ordinary saturation-recovery factor with the prepared
+        # Mz fraction; retain the same T2 decay at the spin echo.
+        fat_t2_s = t2_map[fat_mask]
+        fat_echo_decay = np.exp(-(te_ms / 1000) / fat_t2_s)
+        base_signal = base_signal.copy()
+        base_signal[fat_mask] = rho[fat_mask] * recovered_mz * fat_echo_decay
+    return base_signal
+
+
 brainweb_labels = load_brainweb_slice(BRAINWEB_MINC, N, SLICE_INDEX)
 rho_map, native_t1_map, native_t2_map = brainweb_parameter_maps(brainweb_labels)
+lesion_mask = create_lesion_mask(brainweb_labels.shape)
+gadolinium_enabled = False
+chess_enabled = False
 
 fig, axes = plt.subplots(1, 4, figsize=(19, 6))
 plt.subplots_adjust(left=0.055, right=0.985, bottom=0.47, wspace=0.34)
@@ -132,6 +190,7 @@ ax_image.set(
 )
 fig.colorbar(signal_image, ax=ax_image, fraction=.046, pad=.04,
              label="Relative signal")
+lesion_outline = ax_image.contour(lesion_mask.astype(float), levels=[0.5], colors=["cyan"], linewidths=1.5)
 
 t1_before_line, = ax_t1.plot([], [], "--", color="gray", label="Before Gd")
 t1_after_line, = ax_t1.plot([], [], color="firebrick", lw=2.5, label="With Gd")
@@ -154,9 +213,8 @@ ax_signal.set(title="Spin-echo signal", xlabel="Local gadolinium concentration (
 info = ax_signal.text(0.03, 0.97, "", transform=ax_signal.transAxes, va="top",
                       bbox={"boxstyle": "round", "facecolor": "white", "alpha": 0.9})
 
-# Each material retains its assigned baseline map. The dose control applies one
-# Gd concentration to every non-background label and does not override baseline
-# material properties. TR and TE are global acquisition settings.
+# Each material retains its assigned baseline map. Gadolinium is restricted to
+# the lesion map, and CHESS affects fat only. TR and TE are global settings.
 class TimingSlider(Slider):
     """Clamp user interaction to the other timing slider without moving it."""
 
@@ -186,6 +244,15 @@ te_slider = TimingSlider(fig.add_axes([0.19, 0.29, 0.62, 0.022]),
 tr_slider.other_timing, tr_slider.is_tr = te_slider, True
 te_slider.other_timing, te_slider.is_tr = tr_slider, False
 reset_button = Button(fig.add_axes([0.43, 0.20, 0.14, 0.045]), "Reset")
+gadolinium_button = Button(fig.add_axes([0.08, 0.20, 0.24, 0.045]), "Gadolinium: OFF")
+chess_button = Button(fig.add_axes([0.68, 0.20, 0.24, 0.045]), "CHESS Fat Suppression: OFF")
+chess_delay_slider = Slider(fig.add_axes([0.19, 0.245, 0.62, 0.022]), "CHESS preparation delay (ms)", 0, 100, valinit=CHESS_PREPARATION_DELAY_MS, valstep=1)
+sequence_mode = "Custom settings"
+applying_preset = False
+mode_text = fig.text(0.5, 0.165, "Custom settings | TR = 600 ms | TE = 15 ms",
+                     ha="center", va="center", fontsize=10)
+t1_preset_button = Button(fig.add_axes([0.35, 0.115, 0.14, 0.045]), "T1-Weighted")
+t2_preset_button = Button(fig.add_axes([0.52, 0.115, 0.14, 0.045]), "T2-Weighted")
 
 
 def update(_=None):
@@ -195,6 +262,9 @@ def update(_=None):
     _, _, baseline_t1_s, baseline_t2_s = BRAINWEB_TISSUES[2]
     tr_ms = tr_slider.val
     te_ms = te_slider.val
+    mode_text.set_text(
+        f"{sequence_mode} | TR = {tr_ms:.0f} ms | TE = {te_ms:.0f} ms"
+    )
 
     baseline_r1 = 1 / baseline_t1_s
     baseline_r2 = 1 / baseline_t2_s
@@ -219,19 +289,18 @@ def update(_=None):
         f"Spin-echo signal: gray-matter reference (TR={tr_ms:.0f} ms, TE={te_ms:.0f} ms)"
     )
 
-    # Apply one uniform concentration to every non-background label. This is
-    # not a pharmacokinetic concentration model; each tissue begins from its
-    # own baseline map and therefore retains tissue-dependent relaxation.
-    tissue_mask = brainweb_labels != 0
-    t1_map = native_t1_map.copy()
-    t2_map = native_t2_map.copy()
-    t1_map[tissue_mask] = 1 / (1 / native_t1_map[tissue_mask] + R1_RELAXIVITY * concentration)
-    t2_map[tissue_mask] = 1 / (1 / native_t2_map[tissue_mask] + R2_RELAXIVITY * concentration)
+    concentration_map = create_gadolinium_map(brainweb_labels.shape, lesion_mask, concentration, gadolinium_enabled)
+    t1_map, t2_map = apply_gadolinium_relaxation(native_t1_map, native_t2_map, concentration_map)
     image = rho_map * spin_echo_signal(t1_map, t2_map, tr_ms, te_ms)
+    image = apply_chess_fat_suppression(image, brainweb_labels, native_t1_map, t2_map,
+                                        rho_map, chess_enabled, chess_delay_slider.val, te_ms)
     signal_image.set_data(image)
-    ax_image.set_title(f"BrainWeb spin-echo image: uniform Gd\n(z slice {SLICE_INDEX})")
+    gadolinium_button.label.set_text(f"Gadolinium: {'ON' if gadolinium_enabled else 'OFF'}")
+    chess_button.label.set_text(f"CHESS Fat Suppression: {'ON' if chess_enabled else 'OFF'}")
+    ax_image.set_title(f"BrainWeb spin-echo image: localized Gd / educational CHESS\n(z slice {SLICE_INDEX})")
 
-    info.set_text(f"Uniform Gd: {concentration:.2f} mM\n"
+    info.set_text(f"Lesion Gd: {concentration if gadolinium_enabled else 0:.2f} mM\n"
+                  f"CHESS: {'ON' if chess_enabled else 'OFF'}\n"
                   "Plot reference: gray matter\n"
                   f"Effective T1: {t1_after_s * 1000:.0f} ms\n"
                   f"Effective T2: {t2_after_s * 1000:.1f} ms\n"
@@ -240,12 +309,74 @@ def update(_=None):
 
 
 def reset(_):
-    for slider in (dose_slider, tr_slider, te_slider):
-        slider.reset()
+    global applying_preset, sequence_mode
+    # Put TE back first so the timing constraint cannot clamp the default TR.
+    # Setting sliders directly also works when they already equal the T1
+    # preset; in that case Matplotlib emits no value-changed event.
+    applying_preset = True
+    try:
+        dose_slider.reset()
+        chess_delay_slider.reset()
+        te_slider.set_val(DEFAULT_TE_MS)
+        tr_slider.set_val(DEFAULT_TR_MS)
+        sequence_mode = "Custom settings"
+    finally:
+        applying_preset = False
+    update()
 
 
-for slider in (dose_slider, tr_slider, te_slider):
+for slider in (dose_slider, tr_slider, te_slider, chess_delay_slider):
     slider.on_changed(update)
+
+
+def mark_custom(_=None):
+    global sequence_mode
+    if not applying_preset:
+        sequence_mode = "Custom settings"
+        update()
+
+
+def set_preset(mode, tr_ms, te_ms):
+    """Set the existing timing sliders in an order that respects TE < TR."""
+    global applying_preset, sequence_mode
+    applying_preset = True
+    try:
+        if mode == "T1-weighted preset":
+            te_slider.set_val(te_ms)
+            tr_slider.set_val(tr_ms)
+        else:
+            tr_slider.set_val(tr_ms)
+            te_slider.set_val(te_ms)
+        sequence_mode = mode
+    finally:
+        applying_preset = False
+    update()
+
+
+def choose_t1_preset(_):
+    set_preset("T1-weighted preset", 600, 15)
+
+
+def choose_t2_preset(_):
+    set_preset("T2-weighted preset", 3000, 100)
+
+
+tr_slider.on_changed(mark_custom)
+te_slider.on_changed(mark_custom)
+t1_preset_button.on_clicked(choose_t1_preset)
+t2_preset_button.on_clicked(choose_t2_preset)
+def toggle_gadolinium(_):
+    global gadolinium_enabled
+    gadolinium_enabled = not gadolinium_enabled
+    update()
+
+def toggle_chess(_):
+    global chess_enabled
+    chess_enabled = not chess_enabled
+    update()
+
 reset_button.on_clicked(reset)
+gadolinium_button.on_clicked(toggle_gadolinium)
+chess_button.on_clicked(toggle_chess)
 update()
 plt.show()
